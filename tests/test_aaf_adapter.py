@@ -2105,6 +2105,53 @@ class AAFWriterTests(unittest.TestCase):
     def test_aaf_writer_transitions(self):
         self._verify_aaf(TRANSITIONS_EXAMPLE_PATH)
 
+    def test_aaf_writer_avid_transition_parameters(self):
+        """Avid's own video transitions are written as Avid writes them.
+
+        Media Composer takes a dissolve without its constant parameters and
+        keyframe tangents for an old style effect, and offers to update the
+        sequence on every import ("Effects to advanced keyframe effects").
+        Rewriting Avid's transitions fixture must give back the parameters
+        Avid wrote on each of its video transitions, tangents included.
+        """
+        def _video_transitions(path):
+            transitions = []
+            with aaf2.open(path) as aaf_file:
+                for mob in aaf_file.content.toplevel():
+                    for slot in mob.slots:
+                        if slot.media_kind != "Picture":
+                            continue
+                        for component in getattr(slot.segment, "components",
+                                                 []):
+                            if not isinstance(component, Transition):
+                                continue
+                            group = component["OperationGroup"].value
+                            parameters = {}
+                            for param in group.parameters:
+                                if param.name == "AFX_FG_KEY_OPACITY_U":
+                                    parameters[param.name] = [
+                                        (round(float(point.value), 6), {
+                                            prop.name: str(prop.value)
+                                            for prop in point[
+                                                "ControlPointPointProperties"
+                                            ].value
+                                        })
+                                        for point in param["PointList"].value
+                                    ]
+                                else:
+                                    parameters[param.name] = param.value
+                            transitions.append(
+                                (group.operation.name, parameters))
+            return transitions
+
+        otio_timeline = otio.adapters.read_from_file(TRANSITIONS_EXAMPLE_PATH)
+        fd, tmp_aaf_path = tempfile.mkstemp(suffix='.aaf')
+        otio.adapters.write_to_file(otio_timeline, tmp_aaf_path)
+
+        expected = _video_transitions(TRANSITIONS_EXAMPLE_PATH)
+        self.assertTrue(expected, "fixture should contain video transitions")
+        self.assertEqual(_video_transitions(tmp_aaf_path), expected)
+
     def test_aaf_writer_duplicates(self):
         self._verify_aaf(DUPLICATES_PATH)
 

@@ -70,6 +70,31 @@ AAF_SPEED_MAP_TANGENTS = (
      "PP_TANGENT_MODE_U", "aafInt32", 1),
 )
 
+# The constant parameters Avid writes on its own video transitions, as
+# (AUID, name, typedef, value); 18761 is 0x4949, "II", little-endian. Without
+# them, and the keyframe tangents, Media Composer takes the effect for an old
+# style one and offers to update the sequence. Its dissolve alone also has
+# AFX_FIXED_ASPECT_U.
+AAF_VIDEO_TRANSITION_FIXED_ASPECT = (
+    uuid.UUID("8d56812b-847e-11d5-935a-50f857c10000"),
+    "AFX_FIXED_ASPECT_U", "Boolean", True)
+AAF_VIDEO_TRANSITION_AVID_PARAMETERS = (
+    (uuid.UUID("8d56814d-847e-11d5-935a-50f857c10000"),
+     "AFX_FG_KEY2_ENABLED_U", "Boolean", False),
+    (uuid.UUID("8d568153-847e-11d5-935a-50f857c10000"),
+     "AFX_FG_KEY_SS_ENABLED_U", "Boolean", False),
+    (AAF_PARAMETERDEF_AVIDPARAMETERBYTEORDER,
+     "AvidParameterByteOrder", "aafUInt16", 18761),
+)
+
+# The AvidEffectID Avid writes for each of its video transitions.
+AAF_VIDEO_TRANSITION_AVID_EFFECT_IDS = {
+    "VideoDissolve_2": "EFF2_BLEND_DISSOLVE",
+    "Dip_2": "EFF2_BLEND_DIP",
+    "FadeUp_2": "EFF2_BLEND_FADE_UP",
+    "FadeDown_2": "EFF2_BLEND_FADE_DOWN",
+}
+
 AAF_MOTIONCONTROL_AVID_PARAMETERS = (
     (uuid.UUID("1c5a02d5-e503-4ca6-8617-d7914bb8ac03"),
      "AvidMotionInputFormat", 2),
@@ -816,6 +841,19 @@ class _TrackTranscriber:
         pass
 
     @abc.abstractmethod
+    def _transition_point_properties(self, op_def_name, length, span):
+        """Return the ControlPointPointProperties for one transition keyframe,
+        `span` being the time between the two keyframes as a fraction of the
+        transition's `length` - none by default.
+        """
+        return None
+
+    def _transition_avid_parameters(self, op_def_name):
+        """Return any extra parameters for a transition's OperationGroup -
+        none by default.
+        """
+        return []
+
     def _transition_parameters(self) -> \
             Tuple[List[aaf2.dictionary.ParameterDef], aaf2.misc.Parameter]:
         pass
@@ -1158,7 +1196,12 @@ class _TrackTranscriber:
         properties = [(AAF_PARAMETERDEF_PP_BASE_FRAME_U, "PP_BASE_FRAME_U",
                        "Rational", base_frame)]
         properties.extend(AAF_SPEED_MAP_TANGENTS)
+        return self.aaf_constant_values(properties)
 
+    def aaf_constant_values(self, properties):
+        """Return a ConstantValue for each (AUID, name, typedef, value) in
+        `properties`, registering its ParameterDef.
+        """
         values = []
         for param_auid, param_name, typedef, value in properties:
             param_def = self.aaf_file.create.ParameterDef(
@@ -1240,6 +1283,20 @@ class _TrackTranscriber:
         c2.value = pointlist[1]["Value"]
         c2.time = pointlist[1]["Time"]
 
+        op_def_name = otio_transition.metadata["AAF"][
+            "OperationGroup"
+        ]["Operation"]["Name"]
+
+        # Each keyframe gets its own copy of any properties, they can't be
+        # shared between control points
+        length = int(otio_transition.duration().value)
+        for point in (c1, c2):
+            point_properties = self._transition_point_properties(
+                op_def_name, length,
+                float(pointlist[1]["Time"]) - float(pointlist[0]["Time"]))
+            if point_properties:
+                point["ControlPointPointProperties"].extend(point_properties)
+
         varying_value["PointList"].extend([c1, c2])
 
         op_group_metadata = otio_transition.metadata["AAF"]["OperationGroup"]
@@ -1251,9 +1308,6 @@ class _TrackTranscriber:
         data_def = self.aaf_file.dictionary.lookup_datadef(str(self.media_kind))
 
         description = op_group_metadata["Operation"]["Description"]
-        op_def_name = otio_transition.metadata["AAF"][
-            "OperationGroup"
-        ]["Operation"]["Name"]
 
         # Create OperationDefinition
         op_def = self.aaf_file.create.OperationDef(uuid.UUID(effect_id), op_def_name)
@@ -1269,10 +1323,11 @@ class _TrackTranscriber:
         op_def["Description"].value = str(description)
 
         # Create OperationGroup
-        length = int(otio_transition.duration().value)
         operation_group = self.aaf_file.create.OperationGroup(op_def, length)
         operation_group["DataDefinition"].value = datadef
         operation_group["Parameters"].append(varying_value)
+        operation_group["Parameters"].extend(
+            self._transition_avid_parameters(op_def_name))
 
         # Create Transition
         transition = self.aaf_file.create.Transition(self.media_kind, length)
@@ -1702,6 +1757,37 @@ class VideoTrackTranscriber(_TrackTranscriber):
         descriptor = self.transcribe_otio_aaf_descriptor(descriptor, descriptor_dict)
 
         return descriptor
+
+    def _transition_point_properties(self, op_def_name, length, span):
+        """Return the tangents Avid puts on each keyframe of its own video
+        transitions: flat, and 0.4 of the frames between the two keyframes
+        long, the times being proportional over length - 1 frames.
+        """
+        if op_def_name not in AAF_VIDEO_TRANSITION_AVID_EFFECT_IDS:
+            return None
+        tangent = 0.4 * span * (length - 1)
+        return self.aaf_constant_values([
+            (param_auid, param_name, typedef,
+             -tangent if param_name == "PP_IN_TANGENT_POS_U" else
+             tangent if param_name == "PP_OUT_TANGENT_POS_U" else value)
+            for param_auid, param_name, typedef, value in AAF_SPEED_MAP_TANGENTS
+        ])
+
+    def _transition_avid_parameters(self, op_def_name):
+        """Return the constant parameters Avid writes on its own video
+        transition `op_def_name`, or none if it isn't one of Avid's.
+        """
+        effect_id = AAF_VIDEO_TRANSITION_AVID_EFFECT_IDS.get(op_def_name)
+        if effect_id is None:
+            return []
+        parameters = list(AAF_VIDEO_TRANSITION_AVID_PARAMETERS)
+        if op_def_name == "VideoDissolve_2":
+            parameters.insert(0, AAF_VIDEO_TRANSITION_FIXED_ASPECT)
+        values = self.aaf_constant_values(parameters)
+        values.append(self.aaf_file.create.ConstantValue(
+            self.aaf_file.dictionary.lookup_parameterdef("AvidEffectID"),
+            bytearray(effect_id.encode("ascii") + b"\0")))
+        return values
 
     def _transition_parameters(self):
         """
